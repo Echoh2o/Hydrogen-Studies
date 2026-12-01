@@ -206,7 +206,39 @@ export async function disconnect(): Promise<void> {
 
 const FIRST_RUN_LOOKBACK_DAYS = 90;
 const INCREMENTAL_LOOKBACK_DAYS = 3;
-const ROW_LIMIT_PER_REPORT = 100000;
+// Page size for runReport pagination. A 100k-row (date, pagePath) page with
+// six metrics could take GA4 longer than the 30s request timeout to build;
+// smaller pages keep each call comfortably inside it.
+const ROW_LIMIT_PER_REPORT = 25000;
+// The sync range is pulled in windows of this many days so a 90-day first-run
+// backfill is never issued as one huge runReport (which reliably timed out and,
+// because lastSyncAt is only set on success, kept every run in backfill mode).
+const SYNC_WINDOW_DAYS = 7;
+
+/**
+ * Split an inclusive [startDate, endDate] range (YYYY-MM-DD) into consecutive,
+ * non-overlapping inclusive windows of at most `windowDays` days.
+ */
+export function splitDateRange(
+  startDate: string,
+  endDate: string,
+  windowDays: number = SYNC_WINDOW_DAYS,
+): Array<{ startDate: string; endDate: string }> {
+  const DAY = 86400000;
+  const start = Date.parse(`${startDate}T00:00:00Z`);
+  const end = Date.parse(`${endDate}T00:00:00Z`);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) return [];
+  const step = Math.max(1, Math.floor(windowDays));
+  const out: Array<{ startDate: string; endDate: string }> = [];
+  for (let s = start; s <= end; s += step * DAY) {
+    const e = Math.min(end, s + (step - 1) * DAY);
+    out.push({
+      startDate: new Date(s).toISOString().slice(0, 10),
+      endDate: new Date(e).toISOString().slice(0, 10),
+    });
+  }
+  return out;
+}
 
 interface PageMetricRow {
   date: string;
@@ -468,8 +500,25 @@ async function syncGa4Impl(): Promise<{
   let inserted = 0;
   let updated = 0;
   try {
-    const pageRows = await fetchPageMetrics(oauth, cred.propertyId, startStr, endStr);
-    const searchRows = await fetchSearchTerms(oauth, cred.propertyId, startStr, endStr);
+    // Pull the range window-by-window so each runReport stays well within
+    // the request timeout (see SYNC_WINDOW_DAYS).
+    const pageRows: PageMetricRow[] = [];
+    const searchRows: SearchTermRow[] = [];
+    for (const win of splitDateRange(startStr, endStr)) {
+      try {
+        pageRows.push(...(await fetchPageMetrics(oauth, cred.propertyId, win.startDate, win.endDate)));
+        searchRows.push(...(await fetchSearchTerms(oauth, cred.propertyId, win.startDate, win.endDate)));
+      } catch (err) {
+        logger.error("GA4 sync window failed", err, TAG, {
+          windowStart: win.startDate,
+          windowEnd: win.endDate,
+          rangeStart: startStr,
+          rangeEnd: endStr,
+          isFirstRun,
+        });
+        throw err;
+      }
+    }
 
     const CHUNK = 500;
 
