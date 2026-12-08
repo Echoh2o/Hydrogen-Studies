@@ -104,18 +104,27 @@ router.get("/list", async (req, res) => {
   }
 });
 
-// Get counts for all categorization types
-router.get("/counts", async (req, res) => {
-  // Set content type to JSON explicitly
-  res.setHeader("Content-Type", "application/json");
+// Single in-flight computation shared by all concurrent cache misses, so a
+// burst of requests runs the expensive queries once instead of once per request
+// (which saturated the DB pool and pushed every request past the 30s timeout).
+let categoryCountsPromise: Promise<any> | null = null;
 
-  // Check cache first for immediate response
-  const now = Date.now();
-  if (categoryCountsCache && now - cacheTimestamp < CACHE_TTL) {
-    return res.json(categoryCountsCache);
+function refreshCategoryCounts(): Promise<any> {
+  if (!categoryCountsPromise) {
+    categoryCountsPromise = computeCategoryCounts()
+      .then((result) => {
+        categoryCountsCache = result;
+        cacheTimestamp = Date.now();
+        return result;
+      })
+      .finally(() => {
+        categoryCountsPromise = null;
+      });
   }
+  return categoryCountsPromise;
+}
 
-  try {
+async function computeCategoryCounts(): Promise<any> {
     const { pool } = await import("../db");
 
     // Map consumer-friendly names to database category names
@@ -268,7 +277,8 @@ router.get("/counts", async (req, res) => {
       "Athletes": ["athlete", "athletes", "physically active", "exercise", "training", "endurance", "resistance training", "fatigue", "lactate", "recovery", "muscle damage"],
     };
 
-    for (const [systemName, keywords] of Object.entries(keywordCountMap)) {
+    // Independent queries — run them concurrently rather than sequentially.
+    await Promise.all(Object.entries(keywordCountMap).map(async ([systemName, keywords]) => {
       const likeClauses = keywords.map((_, i) => `LOWER(title) LIKE $${i * 2 + 1} OR LOWER(abstract) LIKE $${i * 2 + 2}`).join(" OR ");
       const params = keywords.flatMap(k => [`%${k}%`, `%${k}%`]);
       try {
@@ -280,7 +290,7 @@ router.get("/counts", async (req, res) => {
       } catch {
         countMap[`__kw_${systemName}`] = 0;
       }
-    }
+    }));
 
     // Map to consumer-friendly names with authentic counts
     const healthConditionCounts = conditionCategories.map((name) => ({
@@ -348,13 +358,38 @@ router.get("/counts", async (req, res) => {
       },
     };
 
-    // Cache the result for fast subsequent requests
-    categoryCountsCache = result;
-    cacheTimestamp = now;
+    return result;
+}
 
+// Get counts for all categorization types
+router.get("/counts", async (req, res) => {
+  // Set content type to JSON explicitly
+  res.setHeader("Content-Type", "application/json");
+
+  const now = Date.now();
+  if (categoryCountsCache) {
+    if (now - cacheTimestamp >= CACHE_TTL) {
+      // Serve stale data immediately and refresh in the background.
+      refreshCategoryCounts().catch((error) => {
+        console.error("Error refreshing category counts:", error);
+      });
+    }
+    return res.json(categoryCountsCache);
+  }
+
+  try {
+    const result = await refreshCategoryCounts();
+    // The timeout middleware may already have sent a 504 while we waited.
+    if (res.headersSent) {
+      console.warn("Category counts computed after response was already sent", {
+        requestId: (req as any).requestId,
+      });
+      return;
+    }
     return res.json(result);
   } catch (error) {
     console.error("Error fetching category counts:", error);
+    if (res.headersSent) return;
     return res.status(500).json({
       success: false,
       error: "Failed to retrieve category counts",
