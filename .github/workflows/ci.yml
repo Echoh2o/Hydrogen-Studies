@@ -38,6 +38,39 @@ jobs:
         run: npx eslint server client/src
         continue-on-error: true
 
+      # Blocking, but only for the files this change touches: a PR (or push)
+      # fails on an ESLint error in any server/ or client/src file it adds or
+      # modifies, so the pre-existing count above can only go down. Warnings
+      # (no-console) are shown and do not block. Files outside eslint.config.js's
+      # scope (tests, other folders) are filtered out before ESLint runs.
+      - name: Lint changed files (blocking)
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE_SHA:-}" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "No base commit to compare against (new branch or manual run); skipping."
+            exit 0
+          fi
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA" || {
+              echo "Base commit $BASE_SHA is not fetchable (force-push?); skipping."
+              exit 0
+            }
+          fi
+          mapfile -t files < <(
+            git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- \
+              'server/*.ts' 'client/src/*.ts' 'client/src/*.tsx' \
+            | grep -Ev '(^|/)__tests__/|\.test\.tsx?$|\.d\.ts$' || true
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No lintable files changed."
+            exit 0
+          fi
+          printf 'Linting %s changed file(s):\n' "${#files[@]}"
+          printf '  %s\n' "${files[@]}"
+          npx eslint --no-warn-ignored "${files[@]}"
+
       # Non-blocking for now: react-quill (abandoned, pins vulnerable quill),
       # exceljs, and sharp still carry high advisories that need a dependency
       # migration/breaking bump (tracked as separate work). Flip to a hard
